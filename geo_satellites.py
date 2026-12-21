@@ -7,14 +7,16 @@
    - suppression des satellites d'inclinaison > 15° ;
    - suppression des satellites dont le dérapage en longitude est trop rapide
      pour être considérés comme maintenus à poste.
-3. Calcul de l'âge de chaque satellite à partir de l'année de lancement
+3. Récupération des noms d'opérateur et de constructeur depuis Satbeams
+   (API publique, mise en cache locale).
+4. Calcul de l'âge de chaque satellite à partir de l'année de lancement
    contenue dans le numéro international de catalogue du TLE.
-4. Affichage (et enregistrement) d'un histogramme par tranches d'âge.
-5. Vue polaire « Terre vue de dessus » : secteurs de longitude de 5°, satellites
+5. Affichage (et enregistrement) d'un histogramme par tranches d'âge.
+6. Vue polaire « Terre vue de dessus » : secteurs de longitude de 5°, satellites
    du secteur disposés radialement du plus jeune au plus ancien, colorés par
    tranche d'âge.
-6. Export CSV des satellites triés par âge croissant (nom, âge, longitude,
-   inclinaison).
+7. Export CSV des satellites triés par âge croissant (nom, âge, longitude,
+   inclinaison, opérateur, constructeur).
 
 Usage :
     python3 geo_satellites.py          # enregistre le graphique PNG
@@ -57,6 +59,8 @@ OUTPUT_IMAGE = BASE_DIR / "geo_age_histogramme.png"
 OUTPUT_SECTORS_IMAGE = BASE_DIR / "geo_secteurs_age.png"
 OUTPUT_CSV = BASE_DIR / "geo_satellites.csv"
 LAND_GEOJSON = BASE_DIR / "ne_110m_land.geojson"
+SATBEAMS_CACHE = BASE_DIR / "satbeams_geo_metadata.json"
+SATBEAMS_API_URL = "https://satbeams.com/api/v1/satellites"
 NATURAL_EARTH_LAND_URL = (
     "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/"
     "master/geojson/ne_110m_land.geojson"
@@ -95,11 +99,14 @@ class GeoInfo:
     """Informations retenues pour un satellite géostationnaire."""
 
     name: str
+    norad_id: int
     inclination_deg: float
     drift_deg_per_day: float
     longitude_deg: float
     launch_year: int
     age_years: float
+    operator_name: str = ""
+    manufacturer_name: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -124,12 +131,12 @@ def download_geo_file(
         if "1 " not in content or "2 " not in content:
             raise ValueError("Réponse Celestrak vide ou invalide")
         destination.write_text(content, encoding="utf-8")
-        print(f"[1/6] Fichier {destination.name} téléchargé depuis Celestrak "
+        print(f"[1/7] Fichier {destination.name} téléchargé depuis Celestrak "
               f"({len(content.splitlines()) // 3} satellites).")
         return destination
     except (requests.RequestException, ValueError) as exc:
         if destination.exists():
-            print(f"[1/6] Téléchargement impossible ({exc}) ; "
+            print(f"[1/7] Téléchargement impossible ({exc}) ; "
                   f"utilisation du fichier local existant {destination.name}.")
             return destination
         raise RuntimeError(
@@ -205,6 +212,7 @@ def load_and_filter_satellites(
         kept.append(
             GeoInfo(
                 name=sat.name,
+                norad_id=int(model.satnum),
                 inclination_deg=inclination_deg,
                 drift_deg_per_day=drift_deg_per_day,
                 longitude_deg=longitude_deg,
@@ -217,7 +225,98 @@ def load_and_filter_satellites(
 
 
 # ---------------------------------------------------------------------------
-# Étape 3 : âges et répartition par tranches
+# Étape 3 : métadonnées Satbeams (opérateur et constructeur)
+# ---------------------------------------------------------------------------
+
+
+def load_satbeams_metadata(
+    cache_path: Path = SATBEAMS_CACHE,
+    refresh: bool = False,
+    timeout: float = 60.0,
+) -> dict[int, dict[str, str]]:
+    """Charge les métadonnées Satbeams des satellites GEO (opérateur, constructeur).
+
+    Le résultat est mis en cache dans ``cache_path``. Sans ``refresh``, le cache
+    local est utilisé s'il existe ; sinon la liste GEO publique de Satbeams est
+    interrogée (``/api/v1/satellites?orbit=GEO``) et indexée par numéro NORAD.
+    """
+    if cache_path.exists() and not refresh:
+        try:
+            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            return {int(norad): entry for norad, entry in payload.get("satellites", {}).items()}
+        except (OSError, ValueError, TypeError):
+            pass
+
+    headers = {"User-Agent": "geo-satellites-age-classifier/1.0", "Accept": "application/json"}
+    metadata: dict[int, dict[str, str]] = {}
+    offset = 0
+    try:
+        while True:
+            response = requests.get(
+                SATBEAMS_API_URL,
+                params={"orbit": "GEO", "limit": 500, "offset": offset},
+                headers=headers,
+                timeout=timeout,
+            )
+            response.raise_for_status()
+            data = response.json().get("data") or {}
+            batch = data.get("satellites") or []
+            if not batch:
+                break
+            for item in batch:
+                norad = item.get("norad_number")
+                if norad is None:
+                    continue
+                metadata[int(norad)] = {
+                    "satbeams_name": item.get("name") or "",
+                    "operator": (item.get("operator_name") or "").strip(),
+                    "manufacturer": (item.get("manufacturer_name") or "").strip(),
+                    "model": (item.get("model_name") or "").strip(),
+                }
+            offset += len(batch)
+            total = data.get("total")
+            if (total is not None and offset >= int(total)) or len(batch) < 500:
+                break
+
+        cache_payload = {
+            "source": "https://satbeams.com/satellites (API /api/v1/satellites?orbit=GEO)",
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "satellites": {str(norad): entry for norad, entry in sorted(metadata.items())},
+        }
+        cache_path.write_text(
+            json.dumps(cache_payload, ensure_ascii=False, indent=1),
+            encoding="utf-8",
+        )
+        print(f"[3/7] Métadonnées Satbeams récupérées pour {len(metadata)} satellites GEO.")
+        return metadata
+    except (requests.RequestException, ValueError, TypeError) as exc:
+        if cache_path.exists():
+            print(f"[3/7] API Satbeams indisponible ({exc}) ; utilisation du cache local.")
+            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            return {int(norad): entry for norad, entry in payload.get("satellites", {}).items()}
+        print(f"[3/7] avertissement : métadonnées Satbeams indisponibles ({exc}).")
+        return metadata
+
+
+def enrich_with_satbeams(
+    satellites: list[GeoInfo],
+    metadata: dict[int, dict[str, str]],
+) -> int:
+    """Renseigne opérateur et constructeur de chaque satellite via son NORAD."""
+    matched = 0
+    for sat in satellites:
+        entry = metadata.get(sat.norad_id)
+        if not entry:
+            continue
+        sat.operator_name = entry.get("operator", "")
+        sat.manufacturer_name = entry.get("manufacturer", "")
+        if sat.operator_name or sat.manufacturer_name:
+            matched += 1
+    return matched
+
+
+# ---------------------------------------------------------------------------
+# Étape 4 : âges et répartition par tranches
 # ---------------------------------------------------------------------------
 
 
@@ -274,7 +373,7 @@ def plot_histogram(
     plt.setp(ax.get_xticklabels(), rotation=25, ha="right")
     fig.tight_layout()
     fig.savefig(output_path, dpi=150)
-    print(f"[4/6] Graphique enregistré dans {output_path}")
+    print(f"[4/7] Graphique enregistré dans {output_path}")
     if show:
         plt.show()
     else:
@@ -569,7 +668,7 @@ def plot_sector_view(
     fig.subplots_adjust(left=0.04, right=0.76, top=0.98, bottom=0.05)
 
     fig.savefig(output_path, dpi=150)
-    print(f"[5/6] Vue par secteurs enregistrée dans {output_path}")
+    print(f"[5/7] Vue par secteurs enregistrée dans {output_path}")
     if show:
         plt.show()
     else:
@@ -581,6 +680,17 @@ def plot_sector_view(
 # ---------------------------------------------------------------------------
 
 
+def format_inclination(value: float) -> str:
+    """Formate l'inclinaison sans masquer les très faibles valeurs par 0.00.
+
+    Deux décimales au-dessus de 0,01°, quatre décimales en dessous pour que les
+    faibles inclinaisons restent visibles dans le CSV.
+    """
+    if 0.0 < abs(value) < 0.01:
+        return f"{value:.4f}"
+    return f"{value:.2f}"
+
+
 def write_csv(
     satellites: list[GeoInfo],
     output_path: Path = OUTPUT_CSV,
@@ -588,22 +698,35 @@ def write_csv(
     """Écrit un CSV des satellites triés par âge croissant.
 
     Colonnes : nom du satellite, âge (années, 1 décimale), longitude de
-    positionnement (degrés, 2 décimales) et inclinaison (degrés, 2 décimales).
+    positionnement (degrés, 2 décimales), inclinaison (degrés, 2 décimales, ou
+    4 décimales pour les valeurs inférieures à 0,01°), opérateur et
+    constructeur (d'après Satbeams).
     """
     ordered = sorted(satellites, key=lambda sat: (sat.age_years, sat.name))
     with output_path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["nom_satellite", "age_annees", "longitude_deg", "inclinaison_deg"])
+        writer.writerow(
+            [
+                "nom_satellite",
+                "age_annees",
+                "longitude_deg",
+                "inclinaison_deg",
+                "operateur",
+                "constructeur",
+            ]
+        )
         for sat in ordered:
             writer.writerow(
                 [
                     sat.name,
                     f"{sat.age_years:.1f}",
                     f"{sat.longitude_deg:.2f}",
-                    f"{sat.inclination_deg:.2f}",
+                    format_inclination(sat.inclination_deg),
+                    sat.operator_name,
+                    sat.manufacturer_name,
                 ]
             )
-    print(f"[6/6] Fichier CSV enregistré dans {output_path}")
+    print(f"[7/7] Fichier CSV enregistré dans {output_path}")
 
 
 # ---------------------------------------------------------------------------
@@ -620,6 +743,11 @@ def main() -> None:
         action="store_true",
         help="affiche le graphique dans une fenêtre interactive (bloquant)",
     )
+    parser.add_argument(
+        "--refresh-satbeams",
+        action="store_true",
+        help="force le rechargement des métadonnées opérateur/constructeur depuis Satbeams",
+    )
     args = parser.parse_args()
 
     # Étape 1
@@ -628,14 +756,19 @@ def main() -> None:
     # Étape 2
     now = datetime.now(timezone.utc)
     satellites, total, rejected_inc, rejected_drift = load_and_filter_satellites(geo_path, now)
-    print(f"[2/6] {total} satellites chargés avec Skyfield.")
+    print(f"[2/7] {total} satellites chargés avec Skyfield.")
     print(f"      - éliminés (inclinaison > {MAX_INCLINATION_DEG:g}°) : {rejected_inc}")
     print(f"      - éliminés (dérapage > {MAX_DRIFT_DEG_PER_DAY:g}°/jour) : {rejected_drift}")
     print(f"      - satellites géostationnaires maintenus à poste retenus : {len(satellites)}")
 
-    # Étape 3 et 4
+    # Étape 3 : opérateur et constructeur (Satbeams)
+    satbeams_metadata = load_satbeams_metadata(refresh=args.refresh_satbeams)
+    matched = enrich_with_satbeams(satellites, satbeams_metadata)
+    print(f"      - satellites appariés à une fiche Satbeams : {matched}/{len(satellites)}")
+
+    # Étapes 4 à 7
     counts = bin_ages(satellites)
-    print(f"[3/6] Âges calculés au {now.date().isoformat()} ; répartition :")
+    print(f"[4/7] Âges calculés au {now.date().isoformat()} ; répartition :")
     for label, count in zip(AGE_LABELS, counts):
         print(f"      {label:<16s} : {count:3d}")
 
