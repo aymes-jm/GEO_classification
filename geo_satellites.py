@@ -7,20 +7,22 @@
    - suppression des satellites d'inclinaison > 15° ;
    - suppression des satellites dont le dérapage en longitude est trop rapide
      pour être considérés comme maintenus à poste.
-3. Récupération des noms d'opérateur et de constructeur depuis Satbeams
-   (API publique, mise en cache locale).
-4. Calcul de l'âge de chaque satellite à partir de l'année de lancement
-   contenue dans le numéro international de catalogue du TLE.
+3. Récupération de l'opérateur, du constructeur et de la date de lancement
+   depuis Satbeams (API publique, mise en cache locale versionnée).
+4. Calcul de l'âge de chaque satellite à partir de la date de lancement
+   Satbeams lorsqu'elle est disponible, sinon d'une estimation annuelle
+   explicitement identifiée dans le CSV.
 5. Affichage (et enregistrement) d'un histogramme par tranches d'âge.
 6. Vue polaire « Terre vue de dessus » : secteurs de longitude de 5°, satellites
    du secteur disposés radialement du plus jeune au plus ancien, colorés par
    tranche d'âge.
-7. Export CSV des satellites triés par âge croissant (nom, âge, longitude,
-   inclinaison, opérateur, constructeur).
+7. Export CSV des satellites triés par âge croissant, avec NORAD, date de
+   lancement et précision de l'âge.
 
 Usage :
-    python3 geo_satellites.py          # enregistre le graphique PNG
-    python3 geo_satellites.py --show   # affiche aussi la fenêtre interactive
+    python3 geo_satellites.py          # enregistre les graphiques et le CSV
+    python3 geo_satellites.py --show   # affiche aussi les fenêtres interactives
+    python3 geo_satellites.py --offline  # utilise uniquement les fichiers locaux
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ import json
 import os
 import sys
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 import matplotlib
@@ -93,6 +95,11 @@ EARTH_RADIUS = 1.0
 FIRST_RADIUS = 1.68
 RADIUS_STEP = 0.155
 
+# Conversion des durées en années et fraîcheur du cache Satbeams.
+YEAR_SECONDS = 365.25 * 86400.0
+SATBEAMS_CACHE_VERSION = 2
+SATBEAMS_CACHE_MAX_AGE = timedelta(hours=24)
+
 
 @dataclass
 class GeoInfo:
@@ -105,6 +112,9 @@ class GeoInfo:
     longitude_deg: float
     launch_year: int
     age_years: float
+    launch_date: date | None = None
+    age_precision: str = "annee"  # ``jour`` ou ``annee``
+    cospar_number: str = ""
     operator_name: str = ""
     manufacturer_name: str = ""
 
@@ -114,33 +124,68 @@ class GeoInfo:
 # ---------------------------------------------------------------------------
 
 
+def validate_tle_content(content: str) -> int:
+    """Valide un catalogue TLE à trois lignes et retourne son nombre de satellites."""
+    lines = [line for line in content.splitlines() if line.strip()]
+    if not lines or len(lines) % 3:
+        raise ValueError("le catalogue Celestrak ne contient pas de blocs TLE complets")
+    for offset in range(0, len(lines), 3):
+        if not lines[offset + 1].startswith("1 ") or not lines[offset + 2].startswith("2 "):
+            raise ValueError(f"bloc TLE invalide à la ligne {offset + 1}")
+    return len(lines) // 3
+
+
 def download_geo_file(
     url: str = CELESTRAK_GEO_URL,
     destination: Path = GEO_FILE,
     timeout: float = 30.0,
+    *,
+    offline: bool = False,
+    allow_stale: bool = False,
 ) -> Path:
-    """Télécharge le catalogue GEO de Celestrak dans ``destination``.
+    """Télécharge le catalogue GEO, sans utiliser de fichier obsolète implicitement.
 
-    En cas d'échec réseau, un fichier local déjà présent est utilisé en secours.
+    ``offline`` impose l'utilisation du fichier local. ``allow_stale`` autorise
+    explicitement ce repli lorsque le téléchargement échoue.
     """
+    if offline:
+        if not destination.exists():
+            raise RuntimeError(
+                f"Mode hors ligne : le fichier local {destination} est introuvable."
+            )
+        try:
+            validate_tle_content(destination.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"Fichier TLE local invalide {destination} : {exc}") from exc
+        print(f"[1/7] Mode hors ligne : utilisation explicite de {destination.name}.")
+        return destination
+
     headers = {"User-Agent": "geo-satellites-age-classifier/1.0"}
     try:
         response = requests.get(url, headers=headers, timeout=timeout)
         response.raise_for_status()
         content = response.text
-        if "1 " not in content or "2 " not in content:
-            raise ValueError("Réponse Celestrak vide ou invalide")
+        count = validate_tle_content(content)
         destination.write_text(content, encoding="utf-8")
         print(f"[1/7] Fichier {destination.name} téléchargé depuis Celestrak "
-              f"({len(content.splitlines()) // 3} satellites).")
+              f"({count} satellites).")
         return destination
-    except (requests.RequestException, ValueError) as exc:
-        if destination.exists():
-            print(f"[1/7] Téléchargement impossible ({exc}) ; "
-                  f"utilisation du fichier local existant {destination.name}.")
+    except (requests.RequestException, ValueError, OSError) as exc:
+        if allow_stale and destination.exists():
+            try:
+                validate_tle_content(destination.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as local_exc:
+                raise RuntimeError(
+                    f"Le fichier TLE local {destination} est invalide : {local_exc}"
+                ) from local_exc
+            print(
+                f"[1/7] AVERTISSEMENT : téléchargement impossible ({exc}) ; "
+                f"utilisation explicite et potentiellement obsolète de {destination.name}."
+            )
             return destination
         raise RuntimeError(
-            f"Impossible de récupérer {url} et aucun fichier local {destination} n'est disponible."
+            f"Impossible de récupérer un catalogue valide depuis {url} : {exc}. "
+            "Utilisez --offline ou --allow-stale pour autoriser le fichier local."
         ) from exc
 
 
@@ -161,6 +206,69 @@ def launch_year_from_intldesg(intldesg: str) -> int | None:
     return 1900 + yy if yy >= 57 else 2000 + yy
 
 
+def cospar_from_intldesg(intldesg: str) -> str:
+    """Convertit un identifiant international TLE en COSPAR ``AAAA-NNNX``."""
+    designator = (intldesg or "").strip().upper()
+    if len(designator) < 5 or not designator[:5].isdigit():
+        return ""
+    year = launch_year_from_intldesg(designator)
+    if year is None:
+        return ""
+    return f"{year:04d}-{int(designator[2:5]):03d}{designator[5:].strip()}"
+
+
+def parse_launch_date(value: object) -> date | None:
+    """Convertit une date ISO Satbeams en date, sans lever d'exception."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc)
+    return parsed.date()
+
+
+def parse_datetime(value: object) -> datetime | None:
+    """Convertit une date ISO en datetime UTC, ou retourne ``None``."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def calculate_age(
+    now: datetime,
+    launch_year: int,
+    launch_date: date | None = None,
+) -> tuple[float, str]:
+    """Retourne ``(âge en années, précision)`` pour une date ou une année.
+
+    Une date Satbeams donne une précision au jour. Sans date exacte, le 1er
+    juillet de l'année TLE est utilisé et la précision est ``annee``.
+    """
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    if launch_date is None:
+        launch = datetime(launch_year, 7, 1, tzinfo=timezone.utc)
+        precision = "annee"
+    else:
+        launch = datetime.combine(launch_date, time.min, tzinfo=timezone.utc)
+        precision = "jour"
+    age = max(0.0, (now - launch).total_seconds() / YEAR_SECONDS)
+    return age, precision
+
+
 def load_and_filter_satellites(
     path: Path,
     now: datetime,
@@ -177,7 +285,8 @@ def load_and_filter_satellites(
     calculée avec Skyfield à l'instant ``now``.
     """
     satellites: list[EarthSatellite] = load.tle_file(str(path))
-    ts = load.timescale()
+    # Les tables internes garantissent aussi l'absence de téléchargement en mode hors ligne.
+    ts = load.timescale(builtin=True)
     t_now = ts.from_datetime(now)
     total = len(satellites)
 
@@ -202,10 +311,9 @@ def load_and_filter_satellites(
         if launch_year is None:
             continue
 
-        # Le TLE ne fournit que l'année de lancement : on prend le 1er juillet
-        # (milieu d'année) pour estimer l'âge avec une erreur maximale de ±6 mois.
-        launch_estimate = datetime(launch_year, 7, 1, tzinfo=timezone.utc)
-        age_years = max(0.0, (now - launch_estimate).total_seconds() / (365.25 * 86400.0))
+        # Estimation initiale ; l'enrichissement Satbeams peut la remplacer par
+        # une date de lancement exacte et passer la précision à ``jour``.
+        age_years, age_precision = calculate_age(now, launch_year)
 
         longitude_deg = float(sat.at(t_now).subpoint().longitude.degrees)
 
@@ -218,6 +326,8 @@ def load_and_filter_satellites(
                 longitude_deg=longitude_deg,
                 launch_year=launch_year,
                 age_years=age_years,
+                age_precision=age_precision,
+                cospar_number=cospar_from_intldesg(model.intldesg),
             )
         )
 
@@ -225,93 +335,250 @@ def load_and_filter_satellites(
 
 
 # ---------------------------------------------------------------------------
-# Étape 3 : métadonnées Satbeams (opérateur et constructeur)
+# Étape 3 : métadonnées Satbeams (opérateur, constructeur et lancement)
 # ---------------------------------------------------------------------------
+
+
+def _text(value: object) -> str:
+    """Normalise une chaîne JSON sans propager de ``None``."""
+    if value is None:
+        return ""
+    return value.strip() if isinstance(value, str) else str(value).strip()
+
+
+def read_satbeams_cache(
+    cache_path: Path,
+) -> tuple[dict[int, dict[str, str]], datetime | None, int | None]:
+    """Lit et valide un cache Satbeams.
+
+    Retourne les métadonnées indexées par NORAD, leur date de collecte et la
+    version du schéma. Une erreur de structure est signalée par ``ValueError``.
+    """
+    payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("satellites"), dict):
+        raise ValueError("le cache Satbeams doit contenir un objet 'satellites'")
+    fetched_at = parse_datetime(payload.get("fetched_at"))
+    version = payload.get("version")
+    if version is not None and (not isinstance(version, int) or isinstance(version, bool)):
+        raise ValueError("la version du cache Satbeams doit être un entier")
+
+    fields = ("satbeams_name", "operator", "manufacturer", "model", "cospar_number", "launch_date")
+    metadata: dict[int, dict[str, str]] = {}
+    for raw_norad, entry in payload["satellites"].items():
+        try:
+            norad = int(raw_norad)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"numéro NORAD de cache invalide : {raw_norad!r}") from exc
+        if not isinstance(entry, dict):
+            raise ValueError(f"fiche Satbeams invalide pour NORAD {norad}")
+        normalized: dict[str, str] = {}
+        for field in fields:
+            value = entry.get(field, "")
+            if value is None:
+                value = ""
+            if not isinstance(value, str):
+                raise ValueError(f"champ '{field}' invalide pour NORAD {norad}")
+            normalized[field] = value.strip()
+        metadata[norad] = normalized
+    return metadata, fetched_at, version
+
+
+def satbeams_cache_is_fresh(
+    fetched_at: datetime | None,
+    version: int | None,
+    now: datetime,
+) -> bool:
+    """Indique si le cache est assez récent et au schéma courant."""
+    if version != SATBEAMS_CACHE_VERSION or fetched_at is None:
+        return False
+    return timedelta(0) <= now - fetched_at <= SATBEAMS_CACHE_MAX_AGE
+
+
+def fetch_satbeams_metadata(
+    timeout: float = 60.0,
+) -> dict[int, dict[str, str]]:
+    """Récupère les fiches GEO Satbeams et valide leur structure."""
+    headers = {"User-Agent": "geo-satellites-age-classifier/1.0", "Accept": "application/json"}
+    metadata: dict[int, dict[str, str]] = {}
+    offset = 0
+    while True:
+        response = requests.get(
+            SATBEAMS_API_URL,
+            params={"orbit": "GEO", "limit": 500, "offset": offset},
+            headers=headers,
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+            raise ValueError("réponse Satbeams sans objet 'data'")
+        data = payload["data"]
+        batch = data.get("satellites") or []
+        if not isinstance(batch, list):
+            raise ValueError("la liste 'satellites' de Satbeams est invalide")
+        if not batch:
+            if data.get("total"):
+                raise ValueError("Satbeams a retourné une page vide malgré des résultats")
+            break
+
+        for item in batch:
+            if not isinstance(item, dict):
+                raise ValueError("fiche Satbeams non objet")
+            raw_norad = item.get("norad_number")
+            if raw_norad is None:
+                continue
+            try:
+                norad = int(raw_norad)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"numéro NORAD Satbeams invalide : {raw_norad!r}") from exc
+            raw_launch_date = item.get("launch_date") or ""
+            launch_date = parse_launch_date(raw_launch_date)
+            metadata[norad] = {
+                "satbeams_name": _text(item.get("name")),
+                "operator": _text(item.get("operator_name")),
+                "manufacturer": _text(item.get("manufacturer_name")),
+                "model": _text(item.get("model_name")),
+                "cospar_number": _text(item.get("cospar_number")).upper(),
+                "launch_date": launch_date.isoformat() if launch_date else "",
+            }
+
+        offset += len(batch)
+        total = data.get("total")
+        if total is not None:
+            try:
+                total = int(total)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("total Satbeams invalide") from exc
+            if offset >= total:
+                break
+        if len(batch) < 500:
+            break
+    return metadata
+
+
+def write_satbeams_cache(
+    cache_path: Path,
+    metadata: dict[int, dict[str, str]],
+    fetched_at: datetime,
+) -> None:
+    """Écrit un cache Satbeams versionné et daté."""
+    payload = {
+        "version": SATBEAMS_CACHE_VERSION,
+        "source": "https://satbeams.com/satellites (API /api/v1/satellites?orbit=GEO)",
+        "fetched_at": fetched_at.isoformat(),
+        "satellites": {str(norad): entry for norad, entry in sorted(metadata.items())},
+    }
+    cache_path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
 def load_satbeams_metadata(
     cache_path: Path = SATBEAMS_CACHE,
     refresh: bool = False,
     timeout: float = 60.0,
+    *,
+    offline: bool = False,
+    allow_stale: bool = False,
+    now: datetime | None = None,
 ) -> dict[int, dict[str, str]]:
-    """Charge les métadonnées Satbeams des satellites GEO (opérateur, constructeur).
+    """Charge des métadonnées Satbeams fraîches ou explicitement autorisées.
 
-    Le résultat est mis en cache dans ``cache_path``. Sans ``refresh``, le cache
-    local est utilisé s'il existe ; sinon la liste GEO publique de Satbeams est
-    interrogée (``/api/v1/satellites?orbit=GEO``) et indexée par numéro NORAD.
+    Un cache de moins de 24 h au schéma courant est réutilisé. Un cache plus
+    ancien n'est pas utilisé silencieusement : il faut ``allow_stale`` ou
+    ``offline``. Sans cache et sans réseau, les métadonnées restent optionnelles
+    et un avertissement indique que les âges seront estimés par année.
     """
-    if cache_path.exists() and not refresh:
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    cached: dict[int, dict[str, str]] | None = None
+    fetched_at: datetime | None = None
+    version: int | None = None
+    cache_error: Exception | None = None
+    if cache_path.exists():
         try:
-            payload = json.loads(cache_path.read_text(encoding="utf-8"))
-            return {int(norad): entry for norad, entry in payload.get("satellites", {}).items()}
-        except (OSError, ValueError, TypeError):
-            pass
+            cached, fetched_at, version = read_satbeams_cache(cache_path)
+        except (OSError, ValueError, TypeError) as exc:
+            cache_error = exc
+            print(f"[3/7] AVERTISSEMENT : cache Satbeams invalide ({exc}).")
 
-    headers = {"User-Agent": "geo-satellites-age-classifier/1.0", "Accept": "application/json"}
-    metadata: dict[int, dict[str, str]] = {}
-    offset = 0
+    if offline:
+        if cached is not None:
+            print("[3/7] Mode hors ligne : cache Satbeams utilisé explicitement (peut être obsolète).")
+            return cached
+        if cache_error is not None:
+            raise RuntimeError(f"Cache Satbeams invalide en mode hors ligne : {cache_error}") from cache_error
+        print("[3/7] AVERTISSEMENT : mode hors ligne sans cache Satbeams ; métadonnées absentes.")
+        return {}
+
+    if cached is not None and not refresh and satbeams_cache_is_fresh(fetched_at, version, now):
+        print(f"[3/7] Cache Satbeams à jour (collecté le {fetched_at.isoformat()}).")
+        return cached
+
     try:
-        while True:
-            response = requests.get(
-                SATBEAMS_API_URL,
-                params={"orbit": "GEO", "limit": 500, "offset": offset},
-                headers=headers,
-                timeout=timeout,
-            )
-            response.raise_for_status()
-            data = response.json().get("data") or {}
-            batch = data.get("satellites") or []
-            if not batch:
-                break
-            for item in batch:
-                norad = item.get("norad_number")
-                if norad is None:
-                    continue
-                metadata[int(norad)] = {
-                    "satbeams_name": item.get("name") or "",
-                    "operator": (item.get("operator_name") or "").strip(),
-                    "manufacturer": (item.get("manufacturer_name") or "").strip(),
-                    "model": (item.get("model_name") or "").strip(),
-                }
-            offset += len(batch)
-            total = data.get("total")
-            if (total is not None and offset >= int(total)) or len(batch) < 500:
-                break
-
-        cache_payload = {
-            "source": "https://satbeams.com/satellites (API /api/v1/satellites?orbit=GEO)",
-            "fetched_at": datetime.now(timezone.utc).isoformat(),
-            "satellites": {str(norad): entry for norad, entry in sorted(metadata.items())},
-        }
-        cache_path.write_text(
-            json.dumps(cache_payload, ensure_ascii=False, indent=1),
-            encoding="utf-8",
-        )
-        print(f"[3/7] Métadonnées Satbeams récupérées pour {len(metadata)} satellites GEO.")
-        return metadata
+        metadata = fetch_satbeams_metadata(timeout=timeout)
     except (requests.RequestException, ValueError, TypeError) as exc:
-        if cache_path.exists():
-            print(f"[3/7] API Satbeams indisponible ({exc}) ; utilisation du cache local.")
-            payload = json.loads(cache_path.read_text(encoding="utf-8"))
-            return {int(norad): entry for norad, entry in payload.get("satellites", {}).items()}
-        print(f"[3/7] avertissement : métadonnées Satbeams indisponibles ({exc}).")
-        return metadata
+        if cached is not None and allow_stale:
+            print(
+                f"[3/7] AVERTISSEMENT : API Satbeams indisponible ({exc}) ; "
+                "utilisation explicite du cache potentiellement obsolète."
+            )
+            return cached
+        if cached is not None or cache_error is not None or refresh:
+            raise RuntimeError(
+                f"Impossible d'actualiser les métadonnées Satbeams : {exc}. "
+                "Utilisez --allow-stale ou --offline pour autoriser le cache local."
+            ) from exc
+        print(
+            f"[3/7] AVERTISSEMENT : API Satbeams indisponible ({exc}) ; "
+            "métadonnées absentes, âges estimés par année."
+        )
+        return {}
+
+    try:
+        write_satbeams_cache(cache_path, metadata, now)
+    except OSError as exc:
+        print(f"[3/7] AVERTISSEMENT : impossible d'écrire le cache Satbeams ({exc}).")
+    print(f"[3/7] Métadonnées Satbeams récupérées pour {len(metadata)} satellites GEO.")
+    return metadata
 
 
 def enrich_with_satbeams(
     satellites: list[GeoInfo],
     metadata: dict[int, dict[str, str]],
+    now: datetime | None = None,
 ) -> int:
-    """Renseigne opérateur et constructeur de chaque satellite via son NORAD."""
+    """Enrichit les satellites par NORAD ou COSPAR et calcule leurs âges."""
+    now = now or datetime.now(timezone.utc)
+    by_cospar = {
+        entry["cospar_number"].upper(): entry
+        for entry in metadata.values()
+        if entry.get("cospar_number")
+    }
     matched = 0
     for sat in satellites:
+        # Réinitialise les champs pour que deux enrichissements successifs restent cohérents.
+        sat.operator_name = ""
+        sat.manufacturer_name = ""
+        sat.launch_date = None
+        sat.age_years, sat.age_precision = calculate_age(now, sat.launch_year)
         entry = metadata.get(sat.norad_id)
-        if not entry:
+        if entry is None and sat.cospar_number:
+            entry = by_cospar.get(sat.cospar_number.upper())
+        if entry is None:
             continue
+
+        matched += 1
         sat.operator_name = entry.get("operator", "")
         sat.manufacturer_name = entry.get("manufacturer", "")
-        if sat.operator_name or sat.manufacturer_name:
-            matched += 1
+        launch_date = parse_launch_date(entry.get("launch_date", ""))
+        if launch_date is not None and launch_date.year != sat.launch_year:
+            print(
+                f"      AVERTISSEMENT : date Satbeams incohérente pour {sat.name} ; "
+                "estimation annuelle conservée."
+            )
+            launch_date = None
+        sat.launch_date = launch_date
+        sat.age_years, sat.age_precision = calculate_age(now, sat.launch_year, launch_date)
     return matched
 
 
@@ -402,40 +669,67 @@ def ensure_land_geojson(
     path: Path = LAND_GEOJSON,
     url: str = NATURAL_EARTH_LAND_URL,
     timeout: float = 30.0,
+    *,
+    offline: bool = False,
 ) -> Path:
-    """Retourne le fichier de polygones continentaux Natural Earth (téléchargé si absent)."""
+    """Retourne un GeoJSON Natural Earth valide, sans réseau en mode hors ligne."""
     if path.exists():
+        return path
+    if offline:
+        print(f"      AVERTISSEMENT : mode hors ligne, {path.name} est absent ; carte sans continents.")
         return path
     try:
         response = requests.get(url, timeout=timeout)
         response.raise_for_status()
-        path.write_text(response.text, encoding="utf-8")
-    except requests.RequestException as exc:
-        print(f"      avertissement : impossible de télécharger les terres émergées ({exc}).")
+        data = response.json()
+        if not isinstance(data, dict) or not isinstance(data.get("features"), list):
+            raise ValueError("GeoJSON Natural Earth sans liste 'features'")
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except (requests.RequestException, OSError, ValueError, TypeError) as exc:
+        print(f"      AVERTISSEMENT : impossible de charger les terres émergées ({exc}) ; carte sans continents.")
     return path
 
 
-def load_land_rings(path: Path = LAND_GEOJSON) -> list[list[tuple[float, float]]]:
-    """Charge les anneaux (lon, lat) des terres émergées depuis le GeoJSON Natural Earth."""
-    data_path = ensure_land_geojson(path)
+def load_land_rings(
+    path: Path = LAND_GEOJSON,
+    *,
+    offline: bool = False,
+) -> list[list[tuple[float, float]]]:
+    """Charge les anneaux GeoJSON en signalant les fichiers invalides."""
+    data_path = ensure_land_geojson(path, offline=offline)
     if not data_path.exists():
         return []
-    data = json.loads(data_path.read_text(encoding="utf-8"))
-    rings: list[list[tuple[float, float]]] = []
-    for feature in data.get("features", []):
-        geometry = feature.get("geometry") or {}
-        geom_type = geometry.get("type")
-        coords = geometry.get("coordinates") or []
-        if geom_type == "Polygon":
-            polygons = [coords]
-        elif geom_type == "MultiPolygon":
-            polygons = coords
-        else:
-            continue
-        for polygon in polygons:
-            for ring in polygon:
-                rings.append([(float(point[0]), float(point[1])) for point in ring])
-    return rings
+    try:
+        data = json.loads(data_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("features"), list):
+            raise ValueError("le GeoJSON doit contenir une liste 'features'")
+        rings: list[list[tuple[float, float]]] = []
+        for feature in data["features"]:
+            if not isinstance(feature, dict):
+                continue
+            geometry = feature.get("geometry") or {}
+            if not isinstance(geometry, dict):
+                continue
+            geom_type = geometry.get("type")
+            coords = geometry.get("coordinates") or []
+            if geom_type == "Polygon":
+                polygons = [coords]
+            elif geom_type == "MultiPolygon":
+                polygons = coords
+            else:
+                continue
+            for polygon in polygons:
+                for ring in polygon:
+                    try:
+                        points = [(float(point[0]), float(point[1])) for point in ring]
+                    except (TypeError, ValueError, IndexError):
+                        continue
+                    if len(points) >= 3:
+                        rings.append(points)
+        return rings
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"      AVERTISSEMENT : GeoJSON invalide ({exc}) ; carte sans continents.")
+        return []
 
 
 def clip_ring_to_north(ring: list[tuple[float, float]]) -> list[tuple[float, float]]:
@@ -548,6 +842,8 @@ def plot_sector_view(
     counts: list[int],
     output_path: Path = OUTPUT_SECTORS_IMAGE,
     show: bool = False,
+    *,
+    offline: bool = False,
 ) -> None:
     """Trace la Terre vue du pôle Nord avec les satellites par secteur de 5°.
 
@@ -558,12 +854,30 @@ def plot_sector_view(
     au plus ancien (vers l'extérieur). Leur couleur indique leur tranche d'âge.
     """
     if not satellites:
+        # Écrase aussi un ancien PNG : ne jamais laisser une sortie obsolète.
+        fig, ax = plt.subplots(figsize=(11, 6))
+        ax.text(
+            0.5,
+            0.5,
+            "Aucun satellite géostationnaire retenu",
+            ha="center",
+            va="center",
+            fontsize=16,
+        )
+        ax.set_axis_off()
+        fig.tight_layout()
+        fig.savefig(output_path, dpi=150)
+        print(f"[5/7] Vue par secteurs enregistrée dans {output_path} (aucun satellite)")
+        if show:
+            plt.show()
+        else:
+            plt.close(fig)
         return
 
     n_sectors = int(round(360.0 / SECTOR_WIDTH_DEG))
     half_sector = SECTOR_WIDTH_DEG / 2.0
     colors = age_bin_colors()
-    land_rings = load_land_rings()
+    land_rings = load_land_rings(offline=offline)
 
     # Regroupement par secteur de 5° centré sur les multiples de 5°.
     sectors: dict[int, list[GeoInfo]] = {k: [] for k in range(n_sectors)}
@@ -695,20 +1009,23 @@ def write_csv(
     satellites: list[GeoInfo],
     output_path: Path = OUTPUT_CSV,
 ) -> None:
-    """Écrit un CSV des satellites triés par âge croissant.
+    """Écrit un CSV traçable, trié par âge croissant.
 
-    Colonnes : nom du satellite, âge (années, 1 décimale), longitude de
-    positionnement (degrés, 2 décimales), inclinaison (degrés, 2 décimales, ou
-    4 décimales pour les valeurs inférieures à 0,01°), opérateur et
-    constructeur (d'après Satbeams).
+    L'âge est écrit avec trois décimales. ``age_precision`` distingue une date
+    exacte au jour d'une estimation annuelle ; ``date_lancement`` est vide dans
+    ce second cas afin de ne pas fabriquer de date précise.
     """
-    ordered = sorted(satellites, key=lambda sat: (sat.age_years, sat.name))
+    ordered = sorted(satellites, key=lambda sat: (sat.age_years, sat.name, sat.norad_id))
     with output_path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(
             [
                 "nom_satellite",
+                "norad_id",
                 "age_annees",
+                "age_precision",
+                "date_lancement",
+                "annee_lancement",
                 "longitude_deg",
                 "inclinaison_deg",
                 "operateur",
@@ -719,7 +1036,11 @@ def write_csv(
             writer.writerow(
                 [
                     sat.name,
-                    f"{sat.age_years:.1f}",
+                    sat.norad_id,
+                    f"{sat.age_years:.3f}",
+                    sat.age_precision,
+                    sat.launch_date.isoformat() if sat.launch_date else "",
+                    sat.launch_year,
                     f"{sat.longitude_deg:.2f}",
                     format_inclination(sat.inclination_deg),
                     sat.operator_name,
@@ -741,40 +1062,62 @@ def main() -> None:
     parser.add_argument(
         "--show",
         action="store_true",
-        help="affiche le graphique dans une fenêtre interactive (bloquant)",
+        help="affiche les graphiques dans des fenêtres interactives (bloquant)",
     )
     parser.add_argument(
         "--refresh-satbeams",
         action="store_true",
-        help="force le rechargement des métadonnées opérateur/constructeur depuis Satbeams",
+        help="force le rechargement des métadonnées Satbeams",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="n'effectue aucun téléchargement et utilise explicitement les fichiers locaux",
+    )
+    parser.add_argument(
+        "--allow-stale",
+        action="store_true",
+        help="autorise le repli sur un fichier local obsolète si le réseau échoue",
     )
     args = parser.parse_args()
+    if args.offline and args.refresh_satbeams:
+        parser.error("--offline et --refresh-satbeams sont incompatibles")
 
-    # Étape 1
-    geo_path = download_geo_file()
-
-    # Étape 2
     now = datetime.now(timezone.utc)
-    satellites, total, rejected_inc, rejected_drift = load_and_filter_satellites(geo_path, now)
-    print(f"[2/7] {total} satellites chargés avec Skyfield.")
-    print(f"      - éliminés (inclinaison > {MAX_INCLINATION_DEG:g}°) : {rejected_inc}")
-    print(f"      - éliminés (dérapage > {MAX_DRIFT_DEG_PER_DAY:g}°/jour) : {rejected_drift}")
-    print(f"      - satellites géostationnaires maintenus à poste retenus : {len(satellites)}")
+    try:
+        # Étape 1 : par défaut, un échec réseau est une erreur, pas un repli silencieux.
+        geo_path = download_geo_file(offline=args.offline, allow_stale=args.allow_stale)
 
-    # Étape 3 : opérateur et constructeur (Satbeams)
-    satbeams_metadata = load_satbeams_metadata(refresh=args.refresh_satbeams)
-    matched = enrich_with_satbeams(satellites, satbeams_metadata)
-    print(f"      - satellites appariés à une fiche Satbeams : {matched}/{len(satellites)}")
+        # Étape 2
+        satellites, total, rejected_inc, rejected_drift = load_and_filter_satellites(geo_path, now)
+        print(f"[2/7] {total} satellites chargés avec Skyfield.")
+        print(f"      - éliminés (inclinaison > {MAX_INCLINATION_DEG:g}°) : {rejected_inc}")
+        print(f"      - éliminés (dérapage > {MAX_DRIFT_DEG_PER_DAY:g}°/jour) : {rejected_drift}")
+        print(f"      - satellites géostationnaires maintenus à poste retenus : {len(satellites)}")
 
-    # Étapes 4 à 7
-    counts = bin_ages(satellites)
-    print(f"[4/7] Âges calculés au {now.date().isoformat()} ; répartition :")
-    for label, count in zip(AGE_LABELS, counts):
-        print(f"      {label:<16s} : {count:3d}")
+        # Étape 3 : opérateur, constructeur et date de lancement (Satbeams).
+        satbeams_metadata = load_satbeams_metadata(
+            refresh=args.refresh_satbeams,
+            offline=args.offline,
+            allow_stale=args.allow_stale,
+            now=now,
+        )
+        matched = enrich_with_satbeams(satellites, satbeams_metadata, now)
+        exact_ages = sum(sat.age_precision == "jour" for sat in satellites)
+        print(f"      - satellites appariés à une fiche Satbeams : {matched}/{len(satellites)}")
+        print(f"      - dates de lancement exactes : {exact_ages}/{len(satellites)}")
 
-    plot_histogram(counts, show=args.show)
-    plot_sector_view(satellites, counts, show=args.show)
-    write_csv(satellites)
+        # Étapes 4 à 7
+        counts = bin_ages(satellites)
+        print(f"[4/7] Âges calculés au {now.date().isoformat()} ; répartition :")
+        for label, count in zip(AGE_LABELS, counts):
+            print(f"      {label:<16s} : {count:3d}")
+
+        plot_histogram(counts, show=args.show)
+        plot_sector_view(satellites, counts, show=args.show, offline=args.offline)
+        write_csv(satellites)
+    except (RuntimeError, ValueError, OSError) as exc:
+        parser.exit(1, f"Erreur : {exc}\n")
 
 
 if __name__ == "__main__":

@@ -1,31 +1,32 @@
 # Classification des satellites géostationnaires
 
-L'objectif est de créer un script python qui affiche le nb de satellites géostationnaires présent dans une tranche d'âge.
+L'objectif est de créer un script Python qui affiche le nombre de satellites géostationnaires présents dans chaque tranche d'âge.
 
-## Etape 1 : lecture du fichier geo.txt
+## Étape 1 : lecture du fichier geo.txt
 
-Récupère le fichier spécifique aux satellites géostationnaires "geo.txt" sur le site web Celestrak.
+Récupère et valide le fichier spécifique aux satellites géostationnaires `geo.txt` sur Celestrak (`GROUP=geo`, format TLE). En mode normal, un échec réseau est une erreur. Les fichiers locaux ne sont utilisés qu'en mode `--offline` ou avec `--allow-stale`.
 
-# Etape 2 : chargement des satellites et tri
+## Étape 2 : chargement des satellites et tri
 
-Lit le fichier à l'aide de la librairie Skyfield.
-Elimine les satellites dont l'inclinaison est supérieure à 15 degrés.
-Elimine les satellites qui présente un dérapage en longitude trop rapide pour être considérés comme des satellites maintenus à poste.
+Lit le fichier avec Skyfield. Élimine les satellites dont l'inclinaison est supérieure à 15 degrés et ceux dont le dérapage en longitude dépasse 0,1 degré par jour.
 
-# Etape 3 : âge des satellites
+## Étape 3 : métadonnées et âge des satellites
 
-A l'aide des informations TLE de chaque satellite courant (date de lancement), calcule l'âge de chaque satellite.
+Récupère les métadonnées Satbeams (opérateur, constructeur et date de lancement) et les apparie par NORAD ou COSPAR. Le cache est versionné, daté et expiré après 24 heures.
 
-# Etape 4 : présentation des résultats
+Calcule l'âge à partir de la date de lancement Satbeams au jour lorsqu'elle est disponible. Sinon, utilise une estimation à partir de l'année de lancement du TLE et marque explicitement la précision `annee` dans le CSV.
 
-Fournis un graphique présentant le nb de satellites par tranches d'âge:
+## Étape 4 : présentation des résultats
 
- - 0 à 1 an,
- - 1 à 2 ans,
- - 2 à 3 ans,
- - 3 à 5 ans,
- - 5 à 7 ans,
- - 7 à 10 ans,
- - 10 à 15 ans,
- - plus de 15 ans.
- 
+Fournit un graphique présentant le nombre de satellites par tranches d'âge :
+
+- 0 à 1 an,
+- 1 à 2 ans,
+- 2 à 3 ans,
+- 3 à 5 ans,
+- 5 à 7 ans,
+- 7 à 10 ans,
+- 10 à 15 ans,
+- plus de 15 ans.
+
+Produis également une vue polaire par secteurs de longitude et un CSV traçable contenant le NORAD, la date de lancement et la précision de l'âge. Les fichiers invalides sont signalés et le cas sans satellite produit des sorties vides plutôt que de conserver d'anciens graphiques.
