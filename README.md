@@ -2,6 +2,16 @@
 
 Script Python qui récupère le catalogue des satellites géostationnaires de Celestrak, filtre ceux maintenus à poste, calcule leur âge à partir de leur TLE et produit des visualisations par tranche d'âge.
 
+## Aperçus
+
+### Nombre de satellites par tranche d'âge
+
+![Histogramme des satellites géostationnaires par tranche d'âge](geo_age_histogramme.png)
+
+### Vue polaire par secteur de longitude de 5°
+
+![Vue de la Terre vue du pôle Nord avec les satellites classés par âge](geo_secteurs_age.png)
+
 ## Installation
 
 ```bash
