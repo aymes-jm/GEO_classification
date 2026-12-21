@@ -12,7 +12,7 @@ Lit le fichier avec Skyfield. Élimine les satellites dont l'inclinaison est sup
 
 ## Étape 3 : métadonnées et âge des satellites
 
-Récupère les métadonnées Satbeams (opérateur, constructeur et date de lancement) et les apparie par NORAD ou COSPAR. Le cache est versionné, daté et expiré après 24 heures.
+Récupère les métadonnées Satbeams (opérateur, constructeur et date de lancement) et les apparie par NORAD ou COSPAR. Le cache est versionné, daté et expiré après 24 heures. Récupère également les transpondeurs via l'endpoint `channels` de Satbeams, compte les identifiants uniques par bande et stocke le résultat dans `satbeams_bands_cache.json`.
 
 Calcule l'âge à partir de la date de lancement Satbeams au jour lorsqu'elle est disponible. Sinon, utilise une estimation à partir de l'année de lancement du TLE et marque explicitement la précision `annee` dans le CSV.
 
@@ -29,4 +29,4 @@ Fournit un graphique présentant le nombre de satellites par tranches d'âge :
 - 10 à 15 ans,
 - plus de 15 ans.
 
-Produis également une vue polaire par secteurs de longitude et un CSV traçable contenant le NORAD, la date de lancement et la précision de l'âge. Les fichiers invalides sont signalés et le cas sans satellite produit des sorties vides plutôt que de conserver d'anciens graphiques.
+Produis également une vue polaire par secteurs de longitude et un CSV traçable contenant le NORAD, la date de lancement, la précision de l'âge et la chaîne `bandes_transpondeurs` (par exemple `C:5,Ku:10`). Les fichiers invalides sont signalés et le cas sans satellite produit des sorties vides plutôt que de conserver d'anciens graphiques.

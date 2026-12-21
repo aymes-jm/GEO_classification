@@ -7,8 +7,8 @@
    - suppression des satellites d'inclinaison > 15° ;
    - suppression des satellites dont le dérapage en longitude est trop rapide
      pour être considérés comme maintenus à poste.
-3. Récupération de l'opérateur, du constructeur et de la date de lancement
-   depuis Satbeams (API publique, mise en cache locale versionnée).
+3. Récupération de l'opérateur, du constructeur, de la date de lancement et
+   des bandes/transpondeurs depuis Satbeams (API publique, caches locaux).
 4. Calcul de l'âge de chaque satellite à partir de la date de lancement
    Satbeams lorsqu'elle est disponible, sinon d'une estimation annuelle
    explicitement identifiée dans le CSV.
@@ -17,7 +17,7 @@
    du secteur disposés radialement du plus jeune au plus ancien, colorés par
    tranche d'âge.
 7. Export CSV des satellites triés par âge croissant, avec NORAD, date de
-   lancement et précision de l'âge.
+   lancement, précision de l'âge et bandes/transpondeurs.
 
 Usage :
     python3 geo_satellites.py          # enregistre les graphiques et le CSV
@@ -62,7 +62,9 @@ OUTPUT_SECTORS_IMAGE = BASE_DIR / "geo_secteurs_age.png"
 OUTPUT_CSV = BASE_DIR / "geo_satellites.csv"
 LAND_GEOJSON = BASE_DIR / "ne_110m_land.geojson"
 SATBEAMS_CACHE = BASE_DIR / "satbeams_geo_metadata.json"
+BANDS_CACHE = BASE_DIR / "satbeams_bands_cache.json"
 SATBEAMS_API_URL = "https://satbeams.com/api/v1/satellites"
+SATBEAMS_CHANNELS_URL = "https://satbeams.com/api/v1/channels"
 NATURAL_EARTH_LAND_URL = (
     "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/"
     "master/geojson/ne_110m_land.geojson"
@@ -99,6 +101,9 @@ RADIUS_STEP = 0.155
 YEAR_SECONDS = 365.25 * 86400.0
 SATBEAMS_CACHE_VERSION = 2
 SATBEAMS_CACHE_MAX_AGE = timedelta(hours=24)
+BANDS_CACHE_VERSION = 1
+BANDS_PAGE_SIZE = 500
+BAND_ORDER = ["C", "Ku", "Ka", "L", "S", "X", "K", "Q", "V", "E"]
 
 
 @dataclass
@@ -117,6 +122,8 @@ class GeoInfo:
     cospar_number: str = ""
     operator_name: str = ""
     manufacturer_name: str = ""
+    satbeams_norad_id: int | None = None
+    bands: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -550,8 +557,8 @@ def enrich_with_satbeams(
     """Enrichit les satellites par NORAD ou COSPAR et calcule leurs âges."""
     now = now or datetime.now(timezone.utc)
     by_cospar = {
-        entry["cospar_number"].upper(): entry
-        for entry in metadata.values()
+        entry["cospar_number"].upper(): (norad, entry)
+        for norad, entry in metadata.items()
         if entry.get("cospar_number")
     }
     matched = 0
@@ -560,14 +567,18 @@ def enrich_with_satbeams(
         sat.operator_name = ""
         sat.manufacturer_name = ""
         sat.launch_date = None
+        sat.satbeams_norad_id = None
+        sat.bands = ""
         sat.age_years, sat.age_precision = calculate_age(now, sat.launch_year)
-        entry = metadata.get(sat.norad_id)
+        entry_norad = sat.norad_id
+        entry = metadata.get(entry_norad)
         if entry is None and sat.cospar_number:
-            entry = by_cospar.get(sat.cospar_number.upper())
-        if entry is None:
+            entry_norad, entry = by_cospar.get(sat.cospar_number.upper(), (None, None))
+        if entry is None or entry_norad is None:
             continue
 
         matched += 1
+        sat.satbeams_norad_id = entry_norad
         sat.operator_name = entry.get("operator", "")
         sat.manufacturer_name = entry.get("manufacturer", "")
         launch_date = parse_launch_date(entry.get("launch_date", ""))
@@ -580,6 +591,224 @@ def enrich_with_satbeams(
         sat.launch_date = launch_date
         sat.age_years, sat.age_precision = calculate_age(now, sat.launch_year, launch_date)
     return matched
+
+
+# ---------------------------------------------------------------------------
+# Bandes de fréquences et transpondeurs Satbeams
+# ---------------------------------------------------------------------------
+
+
+def normalize_band(value: object) -> str:
+    """Normalise les libellés de bandes Satbeams sans changer les bandes inconnues."""
+    band = _text(value)
+    if not band:
+        return ""
+    compact = band.upper().replace("-", "").replace(" ", "")
+    if compact.endswith("BAND"):
+        compact = compact[:-4]
+    canonical = {
+        "C": "C",
+        "KU": "Ku",
+        "KA": "Ka",
+        "L": "L",
+        "S": "S",
+        "X": "X",
+        "K": "K",
+        "Q": "Q",
+        "V": "V",
+        "E": "E",
+    }
+    return canonical.get(compact, band)
+
+
+def format_band_counts(counts: dict[str, int]) -> str:
+    """Formate les compteurs sous la forme ``C:5,Ku:10``."""
+    order = {band: index for index, band in enumerate(BAND_ORDER)}
+    bands = sorted(
+        (band for band, count in counts.items() if count > 0),
+        key=lambda band: (order.get(band, len(order)), band),
+    )
+    return ",".join(f"{band}:{counts[band]}" for band in bands)
+
+
+def fetch_band_counts(norad_id: int, timeout: float = 30.0) -> dict[str, int]:
+    """Récupère le nombre de transpondeurs uniques par bande pour un NORAD."""
+    headers = {"User-Agent": "geo-satellites-age-classifier/1.0", "Accept": "application/json"}
+    band_ids: dict[str, set[object]] = {}
+    offset = 0
+    total: int | None = None
+
+    while True:
+        response = requests.get(
+            SATBEAMS_CHANNELS_URL,
+            params={"norad": norad_id, "limit": BANDS_PAGE_SIZE, "offset": offset},
+            headers=headers,
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+            raise ValueError("réponse Satbeams channels sans objet 'data'")
+        data = payload["data"]
+        batch = data.get("transponders") or []
+        if not isinstance(batch, list):
+            raise ValueError("la liste 'transponders' de Satbeams est invalide")
+        if not batch:
+            try:
+                remaining = int(data.get("total") or 0)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("total Satbeams channels invalide") from exc
+            if remaining > offset:
+                raise ValueError("Satbeams a retourné une page de transpondeurs vide")
+            break
+
+        if total is None and data.get("total") is not None:
+            try:
+                total = int(data["total"])
+            except (TypeError, ValueError) as exc:
+                raise ValueError("total Satbeams channels invalide") from exc
+
+        for item in batch:
+            if not isinstance(item, dict):
+                raise ValueError("transpondeur Satbeams non objet")
+            band = normalize_band(item.get("band"))
+            if not band:
+                continue
+            identifier = item.get("id")
+            if identifier is None:
+                identifier = (
+                    item.get("frequency"),
+                    item.get("polarisation"),
+                    item.get("beam_id"),
+                    item.get("tid"),
+                    item.get("nid"),
+                )
+            try:
+                hash(identifier)
+            except TypeError:
+                identifier = json.dumps(identifier, sort_keys=True, default=str)
+            band_ids.setdefault(band, set()).add(identifier)
+
+        offset += len(batch)
+        if total is not None and offset >= total:
+            break
+        if total is None and len(batch) < BANDS_PAGE_SIZE:
+            break
+
+    return {band: len(identifiers) for band, identifiers in band_ids.items()}
+
+
+def fetch_band_transponders(norad_id: int, timeout: float = 30.0) -> str:
+    """Retourne la chaîne de bandes et compteurs pour un satellite."""
+    return format_band_counts(fetch_band_counts(norad_id, timeout=timeout))
+
+
+def read_bands_cache(cache_path: Path) -> dict[int, str]:
+    """Lit le cache des bandes ; la présence d'une clé vaut donnée récupérée."""
+    payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(payload, dict)
+        or payload.get("version") != BANDS_CACHE_VERSION
+        or not isinstance(payload.get("satellites"), dict)
+    ):
+        raise ValueError("cache des bandes Satbeams invalide ou version non supportée")
+    cached: dict[int, str] = {}
+    for raw_norad, bands in payload["satellites"].items():
+        try:
+            norad = int(raw_norad)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"NORAD de cache des bandes invalide : {raw_norad!r}") from exc
+        if not isinstance(bands, str):
+            raise ValueError(f"valeur de bandes invalide pour NORAD {norad}")
+        cached[norad] = bands
+    return cached
+
+
+def write_bands_cache(cache_path: Path, cached: dict[int, str], fetched_at: datetime) -> None:
+    """Écrit le cache des bandes, y compris les résultats vides."""
+    payload = {
+        "version": BANDS_CACHE_VERSION,
+        "source": SATBEAMS_CHANNELS_URL,
+        "fetched_at": fetched_at.isoformat(),
+        "satellites": {str(norad): cached[norad] for norad in sorted(cached)},
+    }
+    cache_path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def enrich_band_transponders(
+    satellites: list[GeoInfo],
+    cache_path: Path = BANDS_CACHE,
+    *,
+    offline: bool = False,
+    refresh: bool = False,
+    allow_stale: bool = False,
+    timeout: float = 30.0,
+    now: datetime | None = None,
+) -> int:
+    """Remplit les bandes depuis Satbeams et met en cache les résultats.
+
+    Une chaîne vide dans le cache signifie qu'aucun transpondeur n'a été trouvé.
+    En mode hors ligne, seules les valeurs déjà en cache sont utilisées.
+    """
+    cached: dict[int, str] = {}
+    if cache_path.exists():
+        try:
+            cached = read_bands_cache(cache_path)
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"[3/7] AVERTISSEMENT : cache des bandes invalide ({exc}).")
+
+    if offline:
+        missing = 0
+        for sat in satellites:
+            norad = sat.satbeams_norad_id
+            sat.bands = cached.get(norad, "") if norad is not None else ""
+            if norad is not None and norad not in cached:
+                missing += 1
+        if missing:
+            print(
+                f"[3/7] AVERTISSEMENT : mode hors ligne, bandes absentes du cache "
+                f"pour {missing} satellites."
+            )
+        return 0
+
+    now = now or datetime.now(timezone.utc)
+    updated = 0
+    for index, sat in enumerate(satellites, start=1):
+        norad = sat.satbeams_norad_id
+        if norad is None:
+            sat.bands = ""
+            continue
+        if not refresh and norad in cached:
+            sat.bands = cached[norad]
+            continue
+        try:
+            bands = fetch_band_transponders(norad, timeout=timeout)
+        except (requests.RequestException, ValueError, TypeError, OSError) as exc:
+            if allow_stale and norad in cached:
+                sat.bands = cached[norad]
+                print(
+                    f"      AVERTISSEMENT : bandes Satbeams indisponibles pour NORAD {norad} "
+                    f"({exc}) ; utilisation explicite du cache obsolète."
+                )
+            else:
+                sat.bands = ""
+                print(
+                    f"      AVERTISSEMENT : bandes Satbeams indisponibles pour NORAD {norad} "
+                    f"({exc})."
+                )
+            continue
+        cached[norad] = bands
+        sat.bands = bands
+        updated += 1
+        if updated % 25 == 0:
+            print(f"      - bandes récupérées pour {index}/{len(satellites)} satellites.")
+
+    if updated:
+        try:
+            write_bands_cache(cache_path, cached, now)
+        except OSError as exc:
+            print(f"[3/7] AVERTISSEMENT : impossible d'écrire le cache des bandes ({exc}).")
+    return updated
 
 
 # ---------------------------------------------------------------------------
@@ -1013,7 +1242,9 @@ def write_csv(
 
     L'âge est écrit avec trois décimales. ``age_precision`` distingue une date
     exacte au jour d'une estimation annuelle ; ``date_lancement`` est vide dans
-    ce second cas afin de ne pas fabriquer de date précise.
+    ce second cas afin de ne pas fabriquer de date précise. La colonne
+    ``bandes_transpondeurs`` contient les compteurs Satbeams sous la forme
+    ``C:5,Ku:10``.
     """
     ordered = sorted(satellites, key=lambda sat: (sat.age_years, sat.name, sat.norad_id))
     with output_path.open("w", encoding="utf-8", newline="") as handle:
@@ -1030,6 +1261,7 @@ def write_csv(
                 "inclinaison_deg",
                 "operateur",
                 "constructeur",
+                "bandes_transpondeurs",
             ]
         )
         for sat in ordered:
@@ -1045,6 +1277,7 @@ def write_csv(
                     format_inclination(sat.inclination_deg),
                     sat.operator_name,
                     sat.manufacturer_name,
+                    sat.bands,
                 ]
             )
     print(f"[7/7] Fichier CSV enregistré dans {output_path}")
@@ -1067,7 +1300,7 @@ def main() -> None:
     parser.add_argument(
         "--refresh-satbeams",
         action="store_true",
-        help="force le rechargement des métadonnées Satbeams",
+        help="force le rechargement des métadonnées Satbeams et des bandes/transpondeurs",
     )
     parser.add_argument(
         "--offline",
@@ -1095,7 +1328,7 @@ def main() -> None:
         print(f"      - éliminés (dérapage > {MAX_DRIFT_DEG_PER_DAY:g}°/jour) : {rejected_drift}")
         print(f"      - satellites géostationnaires maintenus à poste retenus : {len(satellites)}")
 
-        # Étape 3 : opérateur, constructeur et date de lancement (Satbeams).
+        # Étape 3 : métadonnées, dates de lancement et bandes/transpondeurs (Satbeams).
         satbeams_metadata = load_satbeams_metadata(
             refresh=args.refresh_satbeams,
             offline=args.offline,
@@ -1103,9 +1336,18 @@ def main() -> None:
             now=now,
         )
         matched = enrich_with_satbeams(satellites, satbeams_metadata, now)
+        enrich_band_transponders(
+            satellites,
+            offline=args.offline,
+            refresh=args.refresh_satbeams,
+            allow_stale=args.allow_stale,
+            now=now,
+        )
         exact_ages = sum(sat.age_precision == "jour" for sat in satellites)
+        bands_known = sum(bool(sat.bands) for sat in satellites)
         print(f"      - satellites appariés à une fiche Satbeams : {matched}/{len(satellites)}")
         print(f"      - dates de lancement exactes : {exact_ages}/{len(satellites)}")
+        print(f"      - satellites avec bandes/transpondeurs : {bands_known}/{len(satellites)}")
 
         # Étapes 4 à 7
         counts = bin_ages(satellites)

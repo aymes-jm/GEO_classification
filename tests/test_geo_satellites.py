@@ -80,6 +80,7 @@ class AgeAndCsvTests(unittest.TestCase):
         self.assertEqual(sat.operator_name, "Operateur")
         self.assertEqual(sat.launch_date, date(2020, 7, 5))
         self.assertEqual(sat.age_precision, "jour")
+        self.assertEqual(sat.satbeams_norad_id, 123)
 
     def test_inconsistent_launch_year_falls_back_to_estimate(self) -> None:
         sat = make_sat(launch_year=2020)
@@ -99,6 +100,7 @@ class AgeAndCsvTests(unittest.TestCase):
         exact.age_years = 6.0
         exact.launch_date = date(2020, 7, 5)
         exact.age_precision = "jour"
+        exact.bands = "C:5,Ku:10"
         estimated = make_sat(name="ESTIMÉ", norad_id=456)
         estimated.age_years = 7.0
         with tempfile.TemporaryDirectory() as directory:
@@ -110,10 +112,12 @@ class AgeAndCsvTests(unittest.TestCase):
         self.assertEqual(rows["EXACT"]["norad_id"], "123")
         self.assertEqual(rows["EXACT"]["date_lancement"], "2020-07-05")
         self.assertEqual(rows["EXACT"]["age_precision"], "jour")
+        self.assertEqual(rows["EXACT"]["bandes_transpondeurs"], "C:5,Ku:10")
         self.assertEqual(len(rows["EXACT"]["age_annees"].split(".")[1]), 3)
         self.assertEqual(rows["ESTIMÉ"]["norad_id"], "456")
         self.assertEqual(rows["ESTIMÉ"]["date_lancement"], "")
         self.assertEqual(rows["ESTIMÉ"]["age_precision"], "annee")
+        self.assertEqual(rows["ESTIMÉ"]["bandes_transpondeurs"], "")
 
     def test_age_bin_boundaries(self) -> None:
         satellites = []
@@ -126,6 +130,93 @@ class AgeAndCsvTests(unittest.TestCase):
             [geo.age_bin_index(age) for age in [0, 1, 2, 3, 5, 7, 10, 15, 20]],
             [0, 1, 2, 3, 4, 5, 6, 7, 7],
         )
+
+
+class BandTests(unittest.TestCase):
+    def test_format_and_normalize_bands(self) -> None:
+        self.assertEqual(geo.normalize_band("C-Band"), "C")
+        self.assertEqual(geo.normalize_band("ku"), "Ku")
+        self.assertEqual(geo.normalize_band("Ka band"), "Ka")
+        self.assertEqual(
+            geo.format_band_counts({"Ka": 2, "Ku": 10, "C": 5}),
+            "C:5,Ku:10,Ka:2",
+        )
+        self.assertEqual(geo.format_band_counts({}), "")
+
+    def test_fetch_counts_paginates_and_deduplicates(self) -> None:
+        class FakeResponse:
+            def __init__(self, payload: dict) -> None:
+                self.payload = payload
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return self.payload
+
+        batches = {
+            0: [{"id": 1, "band": "C"}, {"id": 2, "band": "Ku"}],
+            2: [{"id": 2, "band": "Ku"}, {"id": 3, "band": "C-Band"}],
+        }
+        offsets = []
+
+        def fake_get(url: str, params: dict, headers: dict, timeout: float) -> FakeResponse:
+            offsets.append(params["offset"])
+            return FakeResponse({"data": {"total": 3, "transponders": batches[params["offset"]]}})
+
+        with patch.object(geo, "BANDS_PAGE_SIZE", 2), patch.object(
+            geo.requests, "get", side_effect=fake_get
+        ):
+            counts = geo.fetch_band_counts(123)
+        self.assertEqual(counts, {"C": 2, "Ku": 1})
+        self.assertEqual(geo.format_band_counts(counts), "C:2,Ku:1")
+        self.assertEqual(offsets, [0, 2])
+
+    def test_offline_cache_distinguishes_empty_from_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "bands.json"
+            geo.write_bands_cache(cache, {123: "C:5,Ku:10", 456: ""}, NOW)
+            with_bands = make_sat(norad_id=123)
+            with_bands.satbeams_norad_id = 123
+            empty = make_sat(norad_id=456)
+            empty.satbeams_norad_id = 456
+            missing = make_sat(norad_id=789)
+            missing.satbeams_norad_id = 789
+            output = io.StringIO()
+            with patch.object(geo, "fetch_band_transponders") as fetch, redirect_stdout(output):
+                updated = geo.enrich_band_transponders(
+                    [with_bands, empty, missing], cache_path=cache, offline=True, now=NOW
+                )
+            self.assertEqual(updated, 0)
+            self.assertEqual(with_bands.bands, "C:5,Ku:10")
+            self.assertEqual(empty.bands, "")
+            self.assertEqual(missing.bands, "")
+            self.assertIn("1 satellites", output.getvalue())
+            fetch.assert_not_called()
+
+    def test_online_bands_are_cached_and_reused(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "bands.json"
+            sat = make_sat(norad_id=123)
+            sat.satbeams_norad_id = 123
+            with patch.object(
+                geo, "fetch_band_transponders", return_value="C:5,Ku:10"
+            ) as fetch:
+                with redirect_stdout(io.StringIO()):
+                    updated = geo.enrich_band_transponders([sat], cache_path=cache, now=NOW)
+            self.assertEqual(updated, 1)
+            self.assertEqual(sat.bands, "C:5,Ku:10")
+            self.assertEqual(geo.read_bands_cache(cache), {123: "C:5,Ku:10"})
+            fetch.assert_called_once_with(123, timeout=30.0)
+
+            with patch.object(
+                geo, "fetch_band_transponders", side_effect=AssertionError("réseau inattendu")
+            ) as fetch:
+                with redirect_stdout(io.StringIO()):
+                    updated = geo.enrich_band_transponders([sat], cache_path=cache, now=NOW)
+            self.assertEqual(updated, 0)
+            self.assertEqual(sat.bands, "C:5,Ku:10")
+            fetch.assert_not_called()
 
 
 class ResilienceTests(unittest.TestCase):
